@@ -4,7 +4,12 @@ import type { RepositoryRow } from "../worker/domain";
 import type { GitHubCommit } from "../worker/github";
 import { isSummaryGenerationDue } from "../worker/records";
 import { periodBoundsForInstant } from "../worker/lib/time";
-import { initialSince, isStorableCommit } from "../worker/sync";
+import type { GitHubRepository } from "../worker/github";
+import {
+  initialSince,
+  isStorableCommit,
+  repositoryUpsertStatements,
+} from "../worker/sync";
 
 const NOW = "2026-08-20T01:00:00.000Z";
 
@@ -167,5 +172,75 @@ describe("summary generation cadence", () => {
     expect(
       isSummaryGenerationDue(periodBoundsForInstant("monthly", now), null, now),
     ).toBe(true);
+  });
+});
+
+function installed(nodeId: string, name: string): GitHubRepository {
+  return {
+    node_id: nodeId,
+    name,
+    full_name: `onishi/${name}`,
+    visibility: "public",
+    html_url: `https://github.com/onishi/${name}`,
+    default_branch: "main",
+    archived: false,
+    fork: false,
+    updated_at: NOW,
+    owner: { login: "onishi" },
+  };
+}
+
+async function mirror(repositories: GitHubRepository[]): Promise<void> {
+  await env.DB.batch(
+    repositoryUpsertStatements(env.DB, "onishi", repositories, NOW),
+  );
+}
+
+async function rows(): Promise<
+  { id: string; name: string; deleted_at: string | null }[]
+> {
+  const result = await env.DB.prepare(
+    "SELECT id, name, deleted_at FROM repositories ORDER BY id",
+  ).all<{ id: string; name: string; deleted_at: string | null }>();
+  return result.results;
+}
+
+describe("mirroring installed repositories", () => {
+  it("takes over the name of a repository that was deleted and recreated", async () => {
+    await mirror([installed("old_id", "changes")]);
+    await mirror([installed("new_id", "changes")]);
+
+    expect(await rows()).toEqual([
+      { id: "new_id", name: "changes", deleted_at: null },
+      { id: "old_id", name: "changes#old_id", deleted_at: NOW },
+    ]);
+  });
+
+  it("lets two repositories swap names", async () => {
+    await mirror([installed("a", "first"), installed("b", "second")]);
+    await mirror([installed("a", "second"), installed("b", "first")]);
+
+    expect(await rows()).toEqual([
+      { id: "a", name: "second", deleted_at: null },
+      { id: "b", name: "first", deleted_at: null },
+    ]);
+    const aliases = await env.DB.prepare(
+      "SELECT name, repository_id FROM repository_aliases ORDER BY name",
+    ).all();
+    expect(aliases.results).toEqual([
+      { name: "first", repository_id: "a" },
+      { name: "second", repository_id: "b" },
+    ]);
+  });
+
+  it("restores a repository moved aside when it is installed again", async () => {
+    await mirror([installed("old_id", "changes")]);
+    await mirror([installed("new_id", "changes")]);
+    await mirror([installed("old_id", "changes")]);
+
+    expect(await rows()).toEqual([
+      { id: "new_id", name: "changes#new_id", deleted_at: NOW },
+      { id: "old_id", name: "changes", deleted_at: null },
+    ]);
   });
 });
