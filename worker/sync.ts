@@ -10,6 +10,7 @@ import {
   listRepositoryCommitsPage,
   splitCommitMessage,
   type GitHubCommit,
+  type GitHubRepository,
 } from "./github";
 import { rebuildAffectedRecords } from "./records";
 
@@ -58,23 +59,51 @@ async function finishSyncRun(
     .run();
 }
 
-export async function syncOwner(env: Env): Promise<void> {
-  const runId = await startSyncRun(env.DB, "sync-owner");
-  try {
-    const repositories = await listInstalledRepositories(env);
-    const now = new Date().toISOString();
-    const statements = [
-      env.DB.prepare(
+/**
+ * Statements that mirror the installed repositories into D1, in one batch.
+ *
+ * A repository's row is keyed by its GitHub node id, but (owner_login, name)
+ * is unique too. When a repository is deleted and another is created with the
+ * same name, or two repositories swap names, the incoming row would collide
+ * with a row that still holds the name. So every alias is recorded from the
+ * current names first, then each name about to be taken is released by moving
+ * its current holder to a placeholder name, and only then are rows upserted.
+ * A row that is still installed gets its real name back in the same batch; a
+ * row that is gone stays marked deleted under the placeholder.
+ */
+export function repositoryUpsertStatements(
+  db: D1Database,
+  owner: string,
+  repositories: GitHubRepository[],
+  now: string,
+): D1PreparedStatement[] {
+  return [
+    db
+      .prepare(
         "UPDATE repositories SET deleted_at = ?, updated_at = ? WHERE owner_login = ?",
-      ).bind(now, now, env.GITHUB_OWNER),
-      ...repositories.flatMap((repository) => [
-        env.DB.prepare(
+      )
+      .bind(now, now, owner),
+    ...repositories.map((repository) =>
+      db
+        .prepare(
           `INSERT INTO repository_aliases (owner_login, name, repository_id, created_at)
            SELECT owner_login, name, id, ? FROM repositories
            WHERE id = ? AND name <> ? COLLATE NOCASE
            ON CONFLICT(owner_login, name) DO NOTHING`,
-        ).bind(now, repository.node_id, repository.name),
-        env.DB.prepare(
+        )
+        .bind(now, repository.node_id, repository.name),
+    ),
+    ...repositories.map((repository) =>
+      db
+        .prepare(
+          `UPDATE repositories SET name = '~' || lower(hex(id))
+           WHERE owner_login = ? AND name = ? COLLATE NOCASE AND id <> ?`,
+        )
+        .bind(repository.owner.login, repository.name, repository.node_id),
+    ),
+    ...repositories.map((repository) =>
+      db
+        .prepare(
           `INSERT INTO repositories (
                id, owner_login, name, full_name, visibility, html_url, default_branch,
                is_archived, is_fork, github_updated_at, deleted_at, created_at, updated_at
@@ -91,7 +120,8 @@ export async function syncOwner(env: Env): Promise<void> {
                github_updated_at = excluded.github_updated_at,
                deleted_at = NULL,
                updated_at = excluded.updated_at`,
-        ).bind(
+        )
+        .bind(
           repository.node_id,
           repository.owner.login,
           repository.name,
@@ -105,8 +135,21 @@ export async function syncOwner(env: Env): Promise<void> {
           now,
           now,
         ),
-      ]),
-    ];
+    ),
+  ];
+}
+
+export async function syncOwner(env: Env): Promise<void> {
+  const runId = await startSyncRun(env.DB, "sync-owner");
+  try {
+    const repositories = await listInstalledRepositories(env);
+    const now = new Date().toISOString();
+    const statements = repositoryUpsertStatements(
+      env.DB,
+      env.GITHUB_OWNER,
+      repositories,
+      now,
+    );
     await env.DB.batch(statements);
 
     for (let index = 0; index < repositories.length; index += 100) {

@@ -1,10 +1,14 @@
 import { env } from "cloudflare:workers";
 import { describe, expect, it } from "vitest";
 import type { RepositoryRow } from "../worker/domain";
-import type { GitHubCommit } from "../worker/github";
+import type { GitHubCommit, GitHubRepository } from "../worker/github";
 import { isSummaryGenerationDue } from "../worker/records";
 import { periodBoundsForInstant } from "../worker/lib/time";
-import { initialSince, isStorableCommit } from "../worker/sync";
+import {
+  initialSince,
+  isStorableCommit,
+  repositoryUpsertStatements,
+} from "../worker/sync";
 
 const NOW = "2026-08-20T01:00:00.000Z";
 
@@ -167,5 +171,64 @@ describe("summary generation cadence", () => {
     expect(
       isSummaryGenerationDue(periodBoundsForInstant("monthly", now), null, now),
     ).toBe(true);
+  });
+});
+
+function installed(nodeId: string, name: string): GitHubRepository {
+  return {
+    node_id: nodeId,
+    name,
+    full_name: `onishi/${name}`,
+    visibility: "public",
+    html_url: `https://github.com/onishi/${name}`,
+    default_branch: "main",
+    archived: false,
+    fork: false,
+    updated_at: NOW,
+    owner: { login: "onishi" },
+  };
+}
+
+async function mirror(repositories: GitHubRepository[], now: string) {
+  await env.DB.batch(
+    repositoryUpsertStatements(env.DB, "onishi", repositories, now),
+  );
+  const { results } = await env.DB.prepare(
+    `SELECT id, name, deleted_at FROM repositories
+     WHERE owner_login = 'onishi' AND id LIKE 'mirror_%' ORDER BY id`,
+  ).all<{ id: string; name: string; deleted_at: string | null }>();
+  return results;
+}
+
+describe("mirroring installed repositories", () => {
+  it("takes over the name of a deleted repository recreated under it", async () => {
+    await mirror([installed("mirror_old", "demo")], NOW);
+    const rows = await mirror(
+      [installed("mirror_new", "Demo")],
+      "2026-08-20T02:00:00.000Z",
+    );
+    expect(rows).toEqual([
+      { id: "mirror_new", name: "Demo", deleted_at: null },
+      {
+        id: "mirror_old",
+        name: expect.stringMatching(/^~/) as string,
+        deleted_at: "2026-08-20T02:00:00.000Z",
+      },
+    ]);
+  });
+
+  it("lets two repositories swap names", async () => {
+    await mirror(
+      [installed("mirror_a", "alpha"), installed("mirror_b", "beta")],
+      NOW,
+    );
+    const rows = await mirror(
+      [installed("mirror_a", "beta"), installed("mirror_b", "alpha")],
+      "2026-08-20T02:00:00.000Z",
+    );
+    expect(rows).toEqual([
+      { id: "mirror_a", name: "beta", deleted_at: null },
+      { id: "mirror_b", name: "alpha", deleted_at: null },
+    ]);
   });
 });
