@@ -1,10 +1,14 @@
 import { env } from "cloudflare:workers";
 import { describe, expect, it } from "vitest";
 import type { RepositoryRow } from "../worker/domain";
-import type { GitHubCommit } from "../worker/github";
+import type { GitHubCommit, GitHubRepository } from "../worker/github";
 import { isSummaryGenerationDue } from "../worker/records";
 import { periodBoundsForInstant } from "../worker/lib/time";
-import { initialSince, isStorableCommit } from "../worker/sync";
+import {
+  initialSince,
+  isStorableCommit,
+  repositoryUpsertStatements,
+} from "../worker/sync";
 
 const NOW = "2026-08-20T01:00:00.000Z";
 
@@ -167,5 +171,68 @@ describe("summary generation cadence", () => {
     expect(
       isSummaryGenerationDue(periodBoundsForInstant("monthly", now), null, now),
     ).toBe(true);
+  });
+});
+
+function installed(nodeId: string, name: string): GitHubRepository {
+  return {
+    node_id: nodeId,
+    name,
+    full_name: `onishi/${name}`,
+    visibility: "public",
+    html_url: `https://github.com/onishi/${name}`,
+    default_branch: "main",
+    archived: false,
+    fork: false,
+    updated_at: NOW,
+    owner: { login: "onishi" },
+  };
+}
+
+async function syncRepositories(list: GitHubRepository[]): Promise<void> {
+  await env.DB.batch(repositoryUpsertStatements(env.DB, "onishi", list, NOW));
+}
+
+async function repositoryRows(): Promise<
+  { id: string; name: string; deleted_at: string | null }[]
+> {
+  const result = await env.DB.prepare(
+    "SELECT id, name, deleted_at FROM repositories WHERE id LIKE 'upsert_%' ORDER BY id",
+  ).all<{ id: string; name: string; deleted_at: string | null }>();
+  return result.results;
+}
+
+describe("repository list sync", () => {
+  it("takes over the name of a repository deleted and recreated on GitHub", async () => {
+    await syncRepositories([installed("upsert_old", "Recreated")]);
+    await syncRepositories([installed("upsert_new", "recreated")]);
+
+    expect(await repositoryRows()).toEqual([
+      { id: "upsert_new", name: "recreated", deleted_at: null },
+      { id: "upsert_old", name: "upsert_old", deleted_at: NOW },
+    ]);
+  });
+
+  it("handles two repositories swapping names", async () => {
+    await syncRepositories([
+      installed("upsert_a", "alpha"),
+      installed("upsert_b", "beta"),
+    ]);
+    await syncRepositories([
+      installed("upsert_a", "beta"),
+      installed("upsert_b", "alpha"),
+    ]);
+
+    expect(await repositoryRows()).toEqual([
+      { id: "upsert_a", name: "beta", deleted_at: null },
+      { id: "upsert_b", name: "alpha", deleted_at: null },
+    ]);
+    const aliases = await env.DB.prepare(
+      "SELECT name, repository_id FROM repository_aliases WHERE repository_id LIKE 'upsert_%' ORDER BY name",
+    ).all();
+    expect(aliases.results).toEqual([
+      { name: "alpha", repository_id: "upsert_a" },
+      { name: "beta", repository_id: "upsert_b" },
+    ]);
   });
 });
